@@ -1,30 +1,28 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
 #include <math.h>
 
 #define PI 3.14159265358979323846
 
 typedef struct {
-    char riff[4];
-    uint32_t fileSize;
-    char wave[4];
-    char fmt[4];
-    uint32_t fmtSize;
     uint16_t audioFormat;
     uint16_t numChannels;
     uint32_t sampleRate;
     uint32_t byteRate;
     uint16_t blockAlign;
     uint16_t bitsPerSample;
-    char dataHeader[4];
-    uint32_t dataSize;
-} WAVHeader;
+} FmtChunk;
 
 typedef struct {
     double real;
     double imag;
 } Complex;
+
+int check_id(char id[4], const char *target) {
+    return memcmp(id, target, 4) == 0;
+}
 
 int main() {
     FILE *fp = fopen("input.wav", "rb");
@@ -34,26 +32,112 @@ int main() {
         return 1;
     }
 
-    WAVHeader header;
-    fread(&header, sizeof(WAVHeader), 1, fp);
+    char riff[4], wave[4];
+    uint32_t riffSize;
 
-    if (header.bitsPerSample != 16) {
-        printf("16-bit PCM WAV 파일만 지원합니다.\n");
+    fread(riff, 1, 4, fp);
+    fread(&riffSize, 4, 1, fp);
+    fread(wave, 1, 4, fp);
+
+    if (!check_id(riff, "RIFF") || !check_id(wave, "WAVE")) {
+        printf("올바른 WAV 파일이 아닙니다.\n");
         fclose(fp);
         return 1;
     }
 
-    int totalSamples = header.dataSize / (header.bitsPerSample / 8);
-    int samplesPerChannel = totalSamples / header.numChannels;
+    FmtChunk fmt;
+    int foundFmt = 0;
+    int foundData = 0;
+
+    uint32_t dataSize = 0;
+    long dataPosition = 0;
+
+    while (!foundData) {
+        char chunkId[4];
+        uint32_t chunkSize;
+
+        if (fread(chunkId, 1, 4, fp) != 4) break;
+        if (fread(&chunkSize, 4, 1, fp) != 1) break;
+
+        if (check_id(chunkId, "fmt ")) {
+            fread(&fmt, sizeof(FmtChunk), 1, fp);
+
+            // fmt chunk가 16바이트보다 크면 남은 부분 건너뛰기
+            if (chunkSize > sizeof(FmtChunk)) {
+                fseek(fp, chunkSize - sizeof(FmtChunk), SEEK_CUR);
+            }
+
+            foundFmt = 1;
+        }
+        else if (check_id(chunkId, "data")) {
+            dataSize = chunkSize;
+            dataPosition = ftell(fp);
+            foundData = 1;
+            break;
+        }
+        else {
+            // LIST, fact 같은 필요 없는 chunk 건너뛰기
+            fseek(fp, chunkSize, SEEK_CUR);
+        }
+
+        // chunk size가 홀수면 padding 1바이트 건너뛰기
+        if (chunkSize % 2 == 1) {
+            fseek(fp, 1, SEEK_CUR);
+        }
+    }
+
+    if (!foundFmt || !foundData) {
+        printf("fmt 또는 data chunk를 찾지 못했습니다.\n");
+        fclose(fp);
+        return 1;
+    }
+
+    if (fmt.audioFormat != 1) {
+        printf("PCM WAV 파일만 지원합니다.\n");
+        printf("현재 audioFormat = %d\n", fmt.audioFormat);
+        fclose(fp);
+        return 1;
+    }
+
+    if (fmt.bitsPerSample != 16) {
+        printf("16-bit WAV 파일만 지원합니다.\n");
+        printf("현재 bitsPerSample = %d\n", fmt.bitsPerSample);
+        fclose(fp);
+        return 1;
+    }
+
+    int totalSamples = dataSize / (fmt.bitsPerSample / 8);
+    int samplesPerChannel = totalSamples / fmt.numChannels;
+
+    printf("sampleRate = %d Hz\n", fmt.sampleRate);
+    printf("channels = %d\n", fmt.numChannels);
+    printf("bitsPerSample = %d\n", fmt.bitsPerSample);
+    printf("dataSize = %u bytes\n", dataSize);
+    printf("samplesPerChannel = %d\n", samplesPerChannel);
+
+    if (samplesPerChannel <= 0) {
+        printf("샘플 수가 0 이하입니다.\n");
+        fclose(fp);
+        return 1;
+    }
 
     int16_t *rawData = malloc(sizeof(int16_t) * totalSamples);
     double *signal = malloc(sizeof(double) * samplesPerChannel);
 
+    if (rawData == NULL || signal == NULL) {
+        printf("메모리 할당 실패\n");
+        fclose(fp);
+        free(rawData);
+        free(signal);
+        return 1;
+    }
+
+    fseek(fp, dataPosition, SEEK_SET);
     fread(rawData, sizeof(int16_t), totalSamples, fp);
     fclose(fp);
 
     for (int i = 0; i < samplesPerChannel; i++) {
-        signal[i] = rawData[i * header.numChannels] / 32768.0;
+        signal[i] = rawData[i * fmt.numChannels] / 32768.0;
     }
 
     free(rawData);
@@ -66,6 +150,13 @@ int main() {
 
     Complex *X = malloc(sizeof(Complex) * N);
 
+    if (X == NULL) {
+        printf("메모리 할당 실패\n");
+        free(signal);
+        return 1;
+    }
+
+    // DFT 계산
     for (int k = 0; k < N; k++) {
         X[k].real = 0.0;
         X[k].imag = 0.0;
@@ -80,7 +171,7 @@ int main() {
     FILE *out = fopen("spectrum.csv", "w");
 
     if (out == NULL) {
-        printf("spectrum.csv 파일을 만들 수 없습니다.\n");
+        printf("spectrum.csv 파일 생성 실패\n");
         free(signal);
         free(X);
         return 1;
@@ -89,7 +180,7 @@ int main() {
     fprintf(out, "Frequency(Hz),Magnitude\n");
 
     for (int k = 0; k < N / 2; k++) {
-        double frequency = (double)k * header.sampleRate / N;
+        double frequency = (double)k * fmt.sampleRate / N;
         double magnitude = sqrt(X[k].real * X[k].real + X[k].imag * X[k].imag);
 
         fprintf(out, "%lf,%lf\n", frequency, magnitude);
@@ -100,9 +191,7 @@ int main() {
     free(signal);
     free(X);
 
-    printf("분석 완료: spectrum.csv 파일이 생성되었습니다.\n");
-    printf("샘플링 주파수: %d Hz\n", header.sampleRate);
-    printf("분석 샘플 수 N: %d\n", N);
+    printf("분석 완료: spectrum.csv 생성됨\n");
 
     return 0;
 }
